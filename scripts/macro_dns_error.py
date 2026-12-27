@@ -233,6 +233,38 @@ def displacement_pipeline(dns: pv.UnstructuredGrid, macro: pv.UnstructuredGrid):
     return valid, results
 
 
+# ============================================================================ integrals over Omega (Stebel, 2026-12)
+
+def integrals_pipeline(dns: pv.UnstructuredGrid, macro: pv.UnstructuredGrid) -> dict:
+    # | int_Omega sigma_DNS - int_Omega sigma_eff |,  resp.  | int_Omega u_DNS - int_Omega u_eff |
+    # variant B (Stebel, 2026-12-14): two domains, the difference of two integrals. compare() passes each model on its
+    # OWN mesh: dns = the Detailed model on the DNS mesh, macro = the effective model on the macro mesh (not sampled), so
+    # int sigma_DNS is over Omega_h (DNS mesh) and int sigma_eff over Omega_H (macro mesh) (Integrate Variables: the
+    # stress constant per element times its volume, the displacement by its linear interpolant; tetrahedra only, the
+    # fracture triangles have measure zero in Omega)
+    # the stress norm of dsL2 (stress_norm2), the displacement norm of duL2 (mag); |sigma_DNS| and |u_DNS| only for
+    # the normalization below, on a shallow copy so that they do not get into the output vtu
+    dns_mag = dns.copy(deep=False)
+    dns_mag.cell_data["stress_mag"] = np.sqrt(stress_norm2(dns.cell_data["stress"]))
+    dns_mag.point_data["displacement_mag"] = np.linalg.norm(dns.point_data["displacement"], axis=1)
+    i_dns, i_eff = integrate_variables(dns_mag), integrate_variables(macro)
+    int_s_dns = np.asarray(i_dns.cell_data["stress"][0], dtype=float)
+    int_s_eff = np.asarray(i_eff.cell_data["stress_macro"][0], dtype=float)
+    int_u_dns = np.asarray(i_dns.point_data["displacement"][0], dtype=float)
+    int_u_eff = np.asarray(i_eff.point_data["displacement_macro"][0], dtype=float)
+    ds_int = float(np.sqrt(stress_norm2(int_s_dns - int_s_eff))[0])
+    du_int = float(np.linalg.norm(int_u_dns - int_u_eff))
+    # int |sigma_DNS| >= |int sigma_DNS|: unlike |int sigma_DNS| it is not ~0 under a (nearly) antisymmetric load
+    s_abs = float(i_dns.cell_data["stress_mag"][0])
+    u_abs = float(i_dns.point_data["displacement_mag"][0])
+    return dict(volume_dns=float(i_dns.cell_data["Volume"][0]), volume_eff=float(i_eff.cell_data["Volume"][0]),
+                int_stress_dns=int_s_dns, int_stress_eff=int_s_eff,
+                int_displacement_dns=int_u_dns, int_displacement_eff=int_u_eff,
+                dsInt=ds_int, duInt=du_int, int_stress_abs_dns=s_abs, int_displacement_abs_dns=u_abs,
+                # relative to int |.| of the Detailed model (not in the meeting notes, only for orientation)
+                dsInt_rel=100.0 * ds_int / s_abs, duInt_rel=100.0 * du_int / u_abs)
+
+
 # ============================================================================ one DNS / macro pair
 
 def compare(dns_vtu: Path, macro_vtu: Path, out_dir: Path, dns_stress="stress", macro_stress="stress",
@@ -273,6 +305,10 @@ def compare(dns_vtu: Path, macro_vtu: Path, out_dir: Path, dns_stress="stress", 
         out.point_data[name] = np.full((dns.n_points,) + values.shape[1:], np.nan)
         out.point_data[name][dns_point] = values
 
+    # ---- integrals over Omega, variant B: each model over its own mesh (the DNS over the DNS mesh, the effective
+    # model over the macro mesh), the difference of the two integrals
+    results["integrals"] = integrals_pipeline(dns, macro)
+
     out_dir.mkdir(parents=True, exist_ok=True)
     out.save(out_dir / "eff_vs_detailed_error.vtu")
     (out_dir / "eff_vs_detailed_error.txt").write_text(report(results))
@@ -303,7 +339,7 @@ def distribution(q: dict, d: dict) -> list:
 
 def report(r: dict) -> str:
     # the effective model = the former macro problem, the detailed model = the former DNS (Stebel's terminology)
-    s, u = r["stress"], r["displacement"]
+    s, u, i = r["stress"], r["displacement"], r["integrals"]
     row = lambda label, value: f"{label:<{LABEL}}{value}"
     lines = [
         RULE, "MODEL COMPARISON: Effective vs. Detailed (reference: Detailed model)",
@@ -336,8 +372,39 @@ def report(r: dict) -> str:
         "",
         "du_percent [%] over the Detailed model nodes (each node counts once)",
         *distribution(u["quartiles"], u["descriptive_statistics"]),
+        "",
+        *integrals_report(i),
     ]
     return "\n".join(lines) + "\n"
+
+
+def integrals_report(i: dict) -> list:
+    # the last section of the report: the integrals over Omega (integrals_pipeline)
+    row = lambda label, value: f"{label:<{LABEL}}{value}"
+    return [
+        RULE, "INTEGRALS OVER Omega: |int sigma_DNS - int sigma_eff|, |int u_DNS - int u_eff|",
+        "-> Each model integrated over its own mesh: Detailed over the DNS mesh, Effective over the macro mesh",
+        "   (tetrahedra only)", RULE,
+        row("volume of Omega, Detailed model mesh [m^3]", f"{i['volume_dns']:.10g}"),
+        row("volume of Omega, Effective model mesh [m^3]", f"{i['volume_eff']:.10g}"),
+        row("int sigma_DNS (xx yy zz yz xz xy) [Pa m^3]", vector(i["int_stress_dns"], STRESS_IJ)),
+        row("int sigma_eff (xx yy zz yz xz xy) [Pa m^3]", vector(i["int_stress_eff"], STRESS_IJ)),
+        row("dsInt = |int sigma_DNS - int sigma_eff| [Pa m^3]", f"{i['dsInt']:.7g}"),
+        row("int |sigma_DNS| [Pa m^3]", f"{i['int_stress_abs_dns']:.7g}"),
+        row("dsInt / int |sigma_DNS| [%]", f"{i['dsInt_rel']:.7f}"),
+        row("int u_DNS (x y z) [m^4]", vector(i["int_displacement_dns"])),
+        row("int u_eff (x y z) [m^4]", vector(i["int_displacement_eff"])),
+        row("duInt = |int u_DNS - int u_eff| [m^4]", f"{i['duInt']:.7g}"),
+        row("int |u_DNS| [m^4]", f"{i['int_displacement_abs_dns']:.7g}"),
+        row("duInt / int |u_DNS| [%]", f"{i['duInt_rel']:.7f}"),
+    ]
+
+
+def vector(v, ij=None) -> str:
+    # the components of an integral; a 3x3 stress by its six independent components
+    v = np.asarray(v, dtype=float)
+    values = [v.reshape(3, 3)[a, b] for a, b in ij] if ij else list(v)
+    return " ".join(f"{x:.6e}" for x in values)
 
 
 # ============================================================================ all load cases
@@ -355,7 +422,9 @@ def run_batch(dns_run: Path, macro_run: Path, out_root: Path, macro_case_dir: st
             r = compare(dns_vtu, macro_vtu, out_root / bc / case_dir.name, **kw)
             s, u = r["stress"], r["displacement"]
             print(f"{bc}/{case_dir.name}: dsL2 {s['dsL2']:.4f} %, duL2 {u['duL2']:.4f} %")
+            i = r["integrals"]
             rows.append(dict(case=f"{bc}/{case_dir.name}", dsL2=s["dsL2"], duL2=u["duL2"],
+                             dsInt=i["dsInt"], dsInt_rel=i["dsInt_rel"], duInt=i["duInt"], duInt_rel=i["duInt_rel"],
                              **{f"V{t:g}": s[f"V{t:g}"] for t in THRESHOLDS},
                              **{f"P{t:g}": u[f"P{t:g}"] for t in THRESHOLDS},
                              ds_median=s["quartiles"]["median"], ds_q3=s["quartiles"]["q3"],

@@ -86,6 +86,9 @@ def kelvin_from_columns(cols: np.ndarray) -> np.ndarray:
 def gmsh_grid(gmsh_io: GmshIO, el_ids: np.ndarray, cell_type: pv.CellType) -> pv.UnstructuredGrid:
     # the gmsh elements el_ids (all of one type) as a pyvista grid, cells in the el_ids order
     # only the nodes of these elements
+    if len(el_ids) == 0:
+        # e.g. the fracture triangles of a mesh without fractures
+        return pv.UnstructuredGrid()
     el_nodes = np.array([gmsh_io.elements[i][2] for i in el_ids])
     node_ids = np.unique(el_nodes)
     points = np.array([gmsh_io.nodes[i] for i in node_ids], dtype=float)
@@ -107,6 +110,8 @@ def fracture_grid(micro_msh: Path, region_prefix: str) -> pv.UnstructuredGrid:
     el_ids = np.array([i for i in sorted(gmsh_io.elements)
                        if gmsh_io.elements[i][0] == 2 and gmsh_io.elements[i][1][0] in fr_regions])
     grid = gmsh_grid(gmsh_io, el_ids, pv.CellType.TRIANGLE)
+    if grid.n_cells == 0:
+        return grid
     region_id = np.array([gmsh_io.elements[i][1][0] for i in el_ids])
     grid.cell_data["region_id"] = region_id
     grid.cell_data["fracture_id"] = np.array([int(fr_regions[r].rsplit("_", 1)[1]) for r in region_id])
@@ -186,7 +191,8 @@ def micro_measures(micro_msh: Path, cross_section_msh: Path, bulk_region: str, f
     bulk = [i for i, e in gmsh_io.elements.items() if e[0] == 4 and e[1][0] == bulk_id]
     frac = [i for i, e in gmsh_io.elements.items() if e[0] == 2 and e[1][0] in fr_ids]
     xyz = lambda ids: np.array([[gmsh_io.nodes[n] for n in gmsh_io.elements[i][2]] for i in ids], dtype=float)
-    P_b, P_f = xyz(bulk), xyz(frac)
+    # (0, 3, 3) without fractures
+    P_b, P_f = xyz(bulk), xyz(frac).reshape(-1, 3, 3)
     vol_b = np.abs(np.linalg.det(P_b[:, 1:] - P_b[:, :1])) / 6.0
     area_f = 0.5 * np.linalg.norm(np.cross(P_f[:, 1] - P_f[:, 0], P_f[:, 2] - P_f[:, 0]), axis=1)
     vol_f = area_f * np.array([cross_section[i] for i in frac])
@@ -220,7 +226,9 @@ def containing_tetra(grid: pv.UnstructuredGrid, points: np.ndarray) -> np.ndarra
 def fracture_fraction(grid: pv.UnstructuredGrid, micro) -> np.ndarray:
     # phi_macro_el = V_f / (V_b + V_f) per macro element K, the micro elements assigned by containing_tetra
     g_b, vol_b, g_f, vol_f = micro
-    K_of_b, K_of_f = containing_tetra(grid, g_b), containing_tetra(grid, g_f)
+    K_of_b = containing_tetra(grid, g_b)
+    # no fracture triangles: phi_macro_el = 0
+    K_of_f = containing_tetra(grid, g_f) if len(g_f) else np.array([], dtype=int)
     V_b = np.bincount(K_of_b[K_of_b >= 0], weights=vol_b[K_of_b >= 0], minlength=grid.n_cells)
     V_f = np.bincount(K_of_f[K_of_f >= 0], weights=vol_f[K_of_f >= 0], minlength=grid.n_cells)
     return V_f / (V_b + V_f)

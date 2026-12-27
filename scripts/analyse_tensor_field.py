@@ -16,8 +16,9 @@ use C_K_sym. upscale_m writes this symmetrized field next to the raw one (tensor
 it is checked to be 1/2 (C_K + C_K^T) of the raw field. The KUBC vs SUBC difference uses the raw fields.
 
 Everything else the script needs comes from the copy of the config that scripts/main.py saved in the run dir
-(<run_dir>/config.yaml): the file names, the region names, the materials, the fractures (fractures.fixed) and
-the BC types. The criteria of the flags is_macro_el_sym, is_cond2_of_E_good, is_macro_el_iso and
+(<run_dir>/config.yaml): the file names, the region names, the materials, the fractures (fractures.fixed or
+fractures.stochastic, for the report only) and the BC types. The apertures of the fracture regions come from the
+cross-section file of the micro mesh. The criteria of the flags is_macro_el_sym, is_cond2_of_E_good, is_macro_el_iso and
 is_macro_el_within_hrv (CRITERIA: tol_rel_delta_sym, tol_cond2_strain_matrix_E, tol_rel_delta_iso,
 tol_rel_hrv_margin) are in the analysis config; is_C_eff_pd (lambda_min > 0) and is_C_eff_regular
 (|lambda_minabs| > 0) have no tolerance (sec:diag-pd). The eigenvalues of C_K_sym reported: lambda_max, lambda_min
@@ -183,6 +184,22 @@ def section(title: str) -> list:
     return [RULE, title, RULE]
 
 
+def fracture_rows(cfg_fractures: dict) -> list:
+    # the fractures of the run config: each fixed fracture, or the families of the stochastic DFN
+    if cfg_fractures.get("fixed") == []:
+        return [row("fractures", ["none"])]
+    if cfg_fractures.get("fixed"):
+        return [row(f"fracture {i}: radius [m], center, normal",
+                    [f"{float(fr['radius']):g}, {list(fr['center'])}, {list(fr['normal'])}"])
+                for i, fr in enumerate(cfg_fractures["fixed"])]
+    st = cfg_fractures["stochastic"]
+    return [row("stochastic DFN", [f"seed {st['seed']}, keep_families {st.get('keep_families', 'all')}"]),
+            *[row(f"family {name}",
+                  [", ".join(f"{k} {fam.get(k)}" for k in ("dip", "strike", "concentration", "power", "p_30", "r_0",
+                                                          "r_infty", "sample_range"))])
+              for name, fam in st["population"].items()]]
+
+
 def summary(cfg_file: Path, run_cfg: dict, files: dict, bcs: list, fields: dict, diff: dict, crit: dict,
             dCL2: float, V_Omega_E: float) -> list:
     geo, mat = run_cfg["geometry"], run_cfg["materials"]
@@ -208,9 +225,7 @@ def summary(cfg_file: Path, run_cfg: dict, files: dict, bcs: list, fields: dict,
         row("young_modulus_fracture [Pa]", [f"{float(mat['young_modulus_fracture']):g}"]),
         row("poisson_ratio_fracture [-]", [f"{float(mat['poisson_ratio_fracture']):g}"]),
         row("aperture_per_r [-]", [f"{float(mat['aperture_per_r']):g}"]),
-        *[row(f"fracture {i}: radius [m], center, normal",
-              [f"{float(fr['radius']):g}, {list(fr['center'])}, {list(fr['normal'])}"])
-          for i, fr in enumerate(run_cfg["fractures"]["fixed"])],
+        *fracture_rows(run_cfg["fractures"]),
         "",
         "CRITERIA (from the analysis config)",
         *[row(f"{key} [-]", [f"{crit[key]:g}"]) for key in CRITERIA],
@@ -311,7 +326,6 @@ def run_config(cfg_file: Path):
     run_cfg = yaml.safe_load((run_dir / "config.yaml").read_text(encoding="utf-8"))
     geo, mat, macro, loads = (run_cfg["geometry"], run_cfg["materials"], run_cfg["mechanics_macroscale"],
                               run_cfg["loads"])
-    assert run_cfg["fractures"].get("fixed"), "the apertures need the radii of the fractures of fractures.fixed"
     mesh_name = run_cfg["mesh"]["mesh_name"]
     bcs = [str(bc) for bc in run_cfg["run"]["bc_types"]]
 
@@ -353,13 +367,20 @@ def run_config(cfg_file: Path):
     C_f = isotropic_kelvin(float(mat["young_modulus_fracture"]), float(mat["poisson_ratio_fracture"]))
 
     # --- averages of the six micro solutions per BC type over each macro element (the conditioning of the fit)
-    fixed = run_cfg["fractures"]["fixed"]
-    regions = dict(GmshIO(str(files["micro mesh"])).physical)
-    # aperture of the region of fracture i (name ending _<i>): aperture_per_r * its radius (as upscale_m
-    # MicroMesh.aperture_by_region_id)
-    aperture_by_region_id = {tag: float(mat["aperture_per_r"]) * float(fixed[int(name.rsplit("_", 1)[1])]["radius"])
-                             for name, (tag, dim) in regions.items()
-                             if dim == 2 and name.startswith(geo["fracture_region_prefix"])}
+    micro_io = GmshIO(str(files["micro mesh"]))
+    regions = dict(micro_io.physical)
+    # aperture of each fracture region: the cross_section its elements have in the cross-section file the micro
+    # problem read (upscale_m make_cross_section_field: aperture_per_r * the radius of the fracture), so the same
+    # for fixed fractures and a stochastic DFN, whose radii are not in the config
+    fracture_tags = {tag for name, (tag, dim) in regions.items()
+                     if dim == 2 and name.startswith(geo["fracture_region_prefix"])}
+    cs_item = GmshIO(str(files["cross section"])).element_data["cross_section"][0]
+    cross_section = dict(zip(np.asarray(cs_item.tags), np.asarray(cs_item.values, dtype=float).ravel()))
+    aperture_by_region_id = {}
+    for i, (el_type, tags, _nodes) in micro_io.elements.items():
+        # gmsh element type 2 = triangle; tags[0] = the physical region
+        if el_type == 2 and tags[0] in fracture_tags:
+            aperture_by_region_id.setdefault(tags[0], cross_section[i])
     E_K = {}
     for bc in bcs:
         print(f"averages of the micro solutions, {bc}")
